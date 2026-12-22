@@ -279,6 +279,46 @@ describe('an existing KV record is not evidence of provider membership', () => {
     const created = provider.mutations().find((call) => JSON.parse(call.body).email === email);
     assert.equal(JSON.parse(created.body).attribs.subscribed_ip, clientIP);
   });
+
+  it('records the page the form was on as signup_page', async () => {
+    const email = 'invariant-signup-page@example.com';
+    const response = await harness.runtime.dispatchFetch('http://localhost/api/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.78' },
+      body: JSON.stringify({ email, page: '/posts/variance-tax/' }),
+    });
+    await response.json();
+    await drain();
+
+    const created = provider.mutations().find((call) => JSON.parse(call.body).email === email);
+    assert.equal(JSON.parse(created.body).attribs.signup_page, '/posts/variance-tax/');
+  });
+
+  let badPageCaller = 80;
+  for (const [label, page] of [
+    ['a full address', 'https://example.com/posts/x/'],
+    ['a protocol-relative address', '//example.com/x'],
+    ['markup', '/<script>'],
+    ['a query', '/posts/x/?email=a@example.com'],
+    ['a number', 7],
+    ['a path over 200 characters', `/${'a'.repeat(200)}`],
+  ]) {
+    it(`accepts the signup and stores no signup_page for ${label}`, async () => {
+      const email = `invariant-bad-page-${label.replace(/[^a-z]/g, '')}@example.com`;
+      const response = await harness.runtime.dispatchFetch('http://localhost/api/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': `198.51.100.${badPageCaller++}` },
+        body: JSON.stringify({ email, page }),
+      });
+      assert.equal(response.status, 200);
+      await response.json();
+      await drain();
+
+      const created = provider.mutations().find((call) => JSON.parse(call.body).email === email);
+      assert.ok(created);
+      assert.equal('signup_page' in JSON.parse(created.body).attribs, false);
+    });
+  }
 });
 
 describe('the answer is only sent once provider state is known', () => {

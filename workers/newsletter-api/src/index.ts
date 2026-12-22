@@ -143,6 +143,20 @@ interface ParsedBody {
   token?: string;
   honeypot?: string;
   turnstileToken?: string;
+  /** The site path the form was on, as the browser sent it. Unchecked: see `signupPage`. */
+  page?: unknown;
+}
+
+/**
+ * The path of the page a signup came from, or undefined when the value is not a
+ * plain site path. The caller chooses this value, so it is a note for the list
+ * owner and nothing else: it never decides whether a signup is accepted, and a
+ * bad value is dropped instead of refused.
+ */
+export function signupPage(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 200) return undefined;
+  if (!/^\/(?!\/)[A-Za-z0-9/_.~%-]*$/.test(value)) return undefined;
+  return value;
 }
 
 type BodyResult =
@@ -260,6 +274,7 @@ export async function readBody(request: Request, maxBytes = MAX_REQUEST_SIZE): P
         token: params.get('token') ?? undefined,
         honeypot: params.get('honeypot') ?? undefined,
         turnstileToken: params.get(TURNSTILE_FIELD) ?? undefined,
+        page: params.get('page') ?? undefined,
       },
     };
   } catch {
@@ -406,12 +421,12 @@ export async function reconcileSignup(
   seq: number,
   clientIP: string,
   env: Env,
-  options: { welcome: boolean } = { welcome: true },
+  options: { welcome: boolean; page?: string } = { welcome: true },
 ): Promise<void> {
   if (!(await intentStillCurrent(email, seq, env))) return; // superseded (e.g. unsubscribed)
 
   // PRIMARY: Listmonk (subscriber + welcome via /api/tx with thanks template).
-  const created = await createListmonkSubscriber(email, clientIP, env);
+  const created = await createListmonkSubscriber(email, clientIP, env, undefined, options.page);
 
   if (!(await intentStillCurrent(email, seq, env))) return; // intent changed mid-flight
 
@@ -787,7 +802,7 @@ async function callListmonk(env: Env, path: string, init: RequestInit = {}): Pro
   }
 }
 
-async function createListmonkSubscriber(email: string, clientIP: string, env: Env, deadline?: AbortSignal): Promise<{ success: boolean; duplicate?: boolean; permanent?: boolean; error?: string }> {
+async function createListmonkSubscriber(email: string, clientIP: string, env: Env, deadline?: AbortSignal, page?: string): Promise<{ success: boolean; duplicate?: boolean; permanent?: boolean; error?: string }> {
   if (!isListmonkConfigured(env)) {
     return { success: false, error: 'Listmonk not configured' };
   }
@@ -805,6 +820,7 @@ async function createListmonkSubscriber(email: string, clientIP: string, env: En
         attribs: {
           source: 'newsletter-api',
           subscribed_ip: clientIP,
+          ...(page ? { signup_page: page } : {}),
         },
       }),
     });
@@ -1033,6 +1049,7 @@ async function submitIntent(
   request: Request,
   authenticated = false,
   verified = false,
+  page?: string,
 ): Promise<IntentResult> {
   try {
     const response = await coordinator.fetch('https://coordinator/intent', {
@@ -1046,6 +1063,7 @@ async function submitIntent(
         ...requestEvidence(request),
         authenticated,
         verified,
+        page,
       }),
     });
     if (!response.ok) return { outcome: 'failed', error: `coordinator HTTP ${response.status}` };
@@ -1145,13 +1163,14 @@ async function handleSubscribe(request: Request, env: Env, ctx: ExecutionContext
     const authenticated = requireAuth(request, env);
     const challenge = await checkChallenge(body.turnstileToken, clientIP, authenticated, request, env);
     if (challenge instanceof Response) return challenge;
+    const page = signupPage(body.page);
 
     // The coordinator is the production path: one serialized object per address,
     // so this request cannot interleave with a concurrent unsubscribe.
     const coordinator = coordinatorFor(env, email);
     if (!coordinator && env.ENVIRONMENT === 'production') return maintenanceResponse(request, env);
     if (coordinator) {
-      const result = await submitIntent(coordinator, 'subscribed', email, clientIP, request, authenticated, challenge.verified);
+      const result = await submitIntent(coordinator, 'subscribed', email, clientIP, request, authenticated, challenge.verified, page);
       return subscribeResponse(result, request, env);
     }
 
@@ -1176,7 +1195,7 @@ async function handleSubscribe(request: Request, env: Env, ctx: ExecutionContext
       // which is the reason it is being used.
       if (upstream === 'absent') {
         const record = await readRecord(email, env);
-        ctx.waitUntil(reconcileSignup(email, record?.seq ?? 0, clientIP, env, { welcome: false }));
+        ctx.waitUntil(reconcileSignup(email, record?.seq ?? 0, clientIP, env, { welcome: false, page }));
         return subscribeResponse({ outcome: 'pending', created: false }, request, env);
       }
       return subscribeResponse({ outcome, created: false }, request, env);
@@ -1191,7 +1210,7 @@ async function handleSubscribe(request: Request, env: Env, ctx: ExecutionContext
       seq: Date.now(),
     };
     await env.NEWSLETTER_SUBSCRIBERS.put(email, JSON.stringify(record));
-    ctx.waitUntil(reconcileSignup(email, record.seq, clientIP, env, { welcome: true }));
+    ctx.waitUntil(reconcileSignup(email, record.seq, clientIP, env, { welcome: true, page }));
     return subscribeResponse({ outcome: 'completed', created: true }, request, env);
   } catch {
     return jsonResponse({ success: false, error: 'Internal server error' }, 500, request, env);
@@ -1707,10 +1726,12 @@ interface CoordinatorIntent extends RequestEvidence {
   authenticated?: boolean;
   /** Whether a signup passed the challenge or carried the operator token. */
   verified?: boolean;
+  /** The site path the signup form was on. Stored on the Listmonk subscriber. */
+  page?: string;
 }
 
 type IntentInput = Pick<CoordinatorIntent,
-  'desired' | 'email' | 'ip' | 'userAgent' | keyof RequestEvidence | 'authenticated' | 'verified'>;
+  'desired' | 'email' | 'ip' | 'userAgent' | keyof RequestEvidence | 'authenticated' | 'verified' | 'page'>;
 
 interface CoordinatorPending {
   kind: 'create' | 'remove' | 'shadow';
@@ -1860,6 +1881,7 @@ export class SubscriptionCoordinator {
       httpProtocol: input.httpProtocol,
       authenticated: input.authenticated,
       verified: input.verified,
+      page: signupPage(input.page),
     };
 
     // The unsubscribe intent is a durable recipient tombstone, independent of
@@ -2007,7 +2029,7 @@ export class SubscriptionCoordinator {
       return { outcome: 'unverified', reason, retryable: isRetryableLookupReason(reason) };
     }
 
-    const created = await createListmonkSubscriber(intent.email, intent.ip ?? 'unknown', this.env, deadline);
+    const created = await createListmonkSubscriber(intent.email, intent.ip ?? 'unknown', this.env, deadline, intent.page);
     if (!created.success) return { outcome: 'failed', error: created.error ?? 'create failed', retryable: !created.permanent };
 
     // Fence before any mail is sent: a welcome for an intent that has already been
