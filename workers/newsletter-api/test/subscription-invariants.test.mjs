@@ -1882,6 +1882,166 @@ describe('confirming from the blog', () => {
   });
 });
 
+describe('the welcome after a confirmation', () => {
+  const UUID = '7b0f2c1e-58a4-4d36-8e92-c4d1a6f3b905';
+  const WELCOME_BINDINGS = { ...PROVIDER_BINDINGS, DOUBLE_OPTIN: 'on' };
+  const row = (email, overrides = {}) => ({
+    id: 77, uuid: UUID, email, status: 'enabled',
+    lists: [{ id: LIST_ID, subscription_status: 'confirmed' }], ...overrides,
+  });
+  const welcomes = (store) => store.calls.filter((call) => call.method === 'POST' && call.path === '/api/tx');
+  const lookupByUuid = (request) => decodeURIComponent(new URL(request.url).search).includes(`subscribers.uuid = '${UUID}'`);
+
+  /** Listmonk confirms every time unless `confirms` says otherwise; `found` answers the lookup by id. */
+  async function start({ found, confirms = () => true, tx, bindings = WELCOME_BINDINGS }) {
+    const store = createProviderStub();
+    const local = await startRuntime({
+      extraBindings: bindings,
+      outboundService: async (request) => {
+        const url = new URL(request.url);
+        const response = await store.handler(request);
+        if (url.pathname.startsWith('/subscription/optin/')) {
+          return new Response(`<h2>${confirms() ? 'Confirmed' : 'No subscriptions'}</h2>`, { status: 200 });
+        }
+        if (url.pathname === '/api/subscribers' && request.method === 'GET' && lookupByUuid(request)) return found();
+        if (url.pathname === '/api/tx' && tx) return tx();
+        return response;
+      },
+    });
+    const confirm = async (ip) => {
+      const response = await local.runtime.dispatchFetch('http://localhost/api/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ip },
+        body: JSON.stringify({ token: UUID }),
+      });
+      const body = await response.json();
+      await local.drain();
+      return { status: response.status, body };
+    };
+    return { store, local, confirm };
+  }
+  const answer = (...rows) => () => Response.json({ data: { results: rows, total: rows.length } });
+
+  it('goes to the confirmed address with the latest issue and an unsubscribe link', async () => {
+    const email = 'welcome-first@example.com';
+    const { store, local, confirm } = await start({ found: answer(row(email)) });
+    try {
+      const bucket = await local.runtime.getR2Bucket('R2_BUCKET');
+      await bucket.put('newsletter/newsletter-2026-11.html', 'x');
+      await bucket.put('newsletter/newsletter-2026-12.html', 'x');
+      assert.deepEqual(await confirm('198.51.100.120'), { status: 200, body: { success: true } });
+
+      assert.equal(welcomes(store).length, 1);
+      const sent = JSON.parse(welcomes(store)[0].body);
+      assert.equal(sent.subscriber_email, email);
+      assert.equal(sent.template_id, 5);
+      assert.deepEqual(sent.headers, [{ 'Reply-To': 'hi@philippdubach.com' }]);
+      assert.equal(sent.data.latest_newsletter_url, 'https://static.philippdubach.com/newsletter/newsletter-2026-12.html');
+      const link = new URL(sent.data.unsubscribe_url);
+      assert.equal(link.pathname, '/api/unsubscribe');
+      assert.equal(link.searchParams.get('email'), email);
+      assert.equal(link.searchParams.get('token'), tokenFor(email));
+    } finally {
+      await local.dispose();
+    }
+  });
+
+  it('is sent once when Listmonk reports the confirmation twice, even at the same time', async () => {
+    const { store, local, confirm } = await start({ found: answer(row('welcome-twice@example.com')) });
+    try {
+      await Promise.all([confirm('198.51.100.121'), confirm('198.51.100.122')]);
+      await confirm('198.51.100.123');
+      assert.equal(welcomes(store).length, 1);
+    } finally {
+      await local.dispose();
+    }
+  });
+
+  it('is not repeated after a failed send, and the reader still sees success', async () => {
+    const { store, local, confirm } = await start({
+      found: answer(row('welcome-fails@example.com')),
+      tx: () => new Response('{"message":"boom"}', { status: 500 }),
+    });
+    try {
+      for (const ip of ['198.51.100.124', '198.51.100.125']) {
+        assert.deepEqual(await confirm(ip), { status: 200, body: { success: true } });
+      }
+      assert.equal(welcomes(store).length, 1);
+      assert.equal(store.calls.filter((call) => call.path === '/v1/send').length, 0, 'no Plunk fallback');
+    } finally {
+      await local.dispose();
+    }
+  });
+
+  it('is not sent when there was nothing to confirm', async () => {
+    const { store, local, confirm } = await start({ found: answer(row('welcome-nothing@example.com')), confirms: () => false });
+    try {
+      assert.equal((await confirm('198.51.100.126')).body.status, 'nothing_to_confirm');
+      assert.equal(welcomes(store).length, 0);
+    } finally {
+      await local.dispose();
+    }
+  });
+
+  it('is not sent to an address that has asked to leave', async () => {
+    const email = 'welcome-left@example.com';
+    const { store, local, confirm } = await start({ found: answer(row(email)) });
+    try {
+      const response = await local.runtime.dispatchFetch('http://localhost/api/unsubscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.127' },
+        body: JSON.stringify({ email, token: tokenFor(email) }),
+      });
+      await response.json();
+      await confirm('198.51.100.128');
+      assert.equal(welcomes(store).length, 0);
+    } finally {
+      await local.dispose();
+    }
+  });
+
+  for (const [name, found] of [
+    ['a failed lookup', () => new Response('down', { status: 503 })],
+    ['no match', answer()],
+    ['two rows', answer(row('a@example.com'), row('b@example.com'))],
+    ['a row for another id', answer(row('a@example.com', { uuid: '00000000-0000-4000-8000-000000000000' }))],
+    ['a blocklisted subscriber', answer(row('a@example.com', { status: 'blocklisted' }))],
+    ['a subscription that is still unconfirmed', answer(row('a@example.com', { lists: [{ id: LIST_ID, subscription_status: 'unconfirmed' }] }))],
+    ['a confirmation on another list', answer(row('a@example.com', { lists: [{ id: 99, subscription_status: 'confirmed' }] }))],
+  ]) {
+    it(`is not sent on ${name}, and the reader still sees success`, async () => {
+      const { store, local, confirm } = await start({ found });
+      try {
+        assert.deepEqual(await confirm('198.51.100.129'), { status: 200, body: { success: true } });
+        assert.equal(welcomes(store).length, 0);
+      } finally {
+        await local.dispose();
+      }
+    });
+  }
+
+  it('fills every field the welcome template reads', () => {
+    const template = readFileSync(new URL('../../../listmonk/templates/welcome.html', import.meta.url), 'utf8');
+    const fields = new Set([...template.matchAll(/\.Tx\.Data\.(\w+)/g)].map((match) => match[1]));
+    assert.deepEqual([...fields].sort(), ['latest_newsletter_url', 'unsubscribe_url']);
+  });
+
+  for (const [name, bindings] of [
+    ['under single opt-in', PROVIDER_BINDINGS],
+    ['without a template id', { ...WELCOME_BINDINGS, LISTMONK_WELCOME_TEMPLATE_ID: '' }],
+  ]) {
+    it(`is off ${name}`, async () => {
+      const { store, local, confirm } = await start({ found: answer(row('welcome-off@example.com')), bindings });
+      try {
+        assert.deepEqual((await confirm('198.51.100.130')).body, { success: true });
+        assert.equal(welcomes(store).length, 0);
+      } finally {
+        await local.dispose();
+      }
+    });
+  }
+});
+
 describe('the public subscriber count', () => {
   it('counts only confirmed subscribers', async () => {
     const store = createProviderStub();

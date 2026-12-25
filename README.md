@@ -27,8 +27,7 @@ Email button -> philippdubach.com/?confirm#<id> -> POST /api/confirm -> Listmonk
 4. The coordinator reads the current state from Listmonk. It creates the subscriber if the address is absent. It does not overwrite a blocklisted or unsubscribed address.
 5. Listmonk sends the confirmation email, because list 3 is a double opt-in list. If the link is unclicked after 48 hours, the coordinator asks Listmonk to send it once more. This reminder is armed only for a verified signup: one that passed the challenge or carried the operator token.
 6. The email button opens the site. The site posts the subscriber id to `/api/confirm`, and the Worker confirms in Listmonk.
-
-The Worker sends no welcome email while `DOUBLE_OPTIN` is `on`.
+7. After a confirmation that succeeds, the Worker sends one welcome email with Listmonk template `LISTMONK_WELCOME_TEMPLATE_ID`. Each address gets it at most once. The welcome is best effort: a failure is logged, it is not retried, and the reader still sees that the subscription is confirmed.
 
 Listmonk is the source of truth. KV keeps a shadow record of each signup: the time, IP address, user agent, ASN, ASN organization, whether a `Sec-CH-UA` header was present, the HTTP protocol and whether the signup was verified. The first record for an address is kept. The ASN, the header and the protocol are evidence for the report and for cleanup. The Worker never refuses a request because of them. KV also holds the rate limit counters and caches. A KV record does not prove that an address is subscribed.
 

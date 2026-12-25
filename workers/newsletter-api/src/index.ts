@@ -68,6 +68,7 @@ const UNSUBSCRIBE_TOKEN_VERSION = 'v1';
 // blog's endpoint configuration previously pointed at a hostname that does not
 // resolve.  Override via UNSUBSCRIBE_BASE_URL if a custom domain is added.
 const DEFAULT_UNSUBSCRIBE_BASE_URL = 'https://newsletter-api.philippd.workers.dev';
+const REPLY_TO = 'hi@philippdubach.com';
 const RATE_LIMIT_WINDOW_MS = 60000;
 const RATE_LIMIT_MAX_REQUESTS = 5;
 const MAX_EMAIL_LENGTH = 320;
@@ -908,6 +909,9 @@ async function sendListmonkWelcome(email: string, env: Env, deadline?: AbortSign
     const latestUrl = await raceDeadline(getLatestNewsletterUrl(env), deadline, null);
     const data: Record<string, string> = {};
     if (latestUrl) data.latest_newsletter_url = latestUrl;
+    // A transactional template has no {{ UnsubscribeURL }}, so the Worker signs one.
+    const token = await signUnsubscribeToken(email, env);
+    if (token) data.unsubscribe_url = unsubscribeUrl(email, token, env);
 
     const resp = await callListmonk(env, '/api/tx', {
       method: 'POST',
@@ -917,6 +921,7 @@ async function sendListmonkWelcome(email: string, env: Env, deadline?: AbortSign
         template_id: templateId,
         data,
         messenger: 'email',
+        headers: [{ 'Reply-To': REPLY_TO }],
       }),
     });
     if (resp.ok) return { success: true };
@@ -969,7 +974,7 @@ async function sendPlunkWelcomeFallback(subscriberEmail: string, env: Env, deadl
   const emailPayload = {
     from: { name: 'Philipp D. Dubach - AI & Markets', email: 'newsletter@m.philippdubach.com' },
     to: subscriberEmail,
-    reply: 'hi@philippdubach.com',
+    reply: REPLY_TO,
     subject: 'Welcome to the Newsletter',
     body: `
       <p>Thanks for subscribing!</p>
@@ -1224,6 +1229,51 @@ const CONFIRMED_PAGE = /<h2[^>]*>\s*Confirmed\s*<\/h2>/;
 const TEXT_NOTHING_TO_CONFIRM = 'This link has already been used or the subscription has ended.';
 
 /**
+ * The address behind a subscriber id, only if Listmonk reports it as enabled and
+ * confirmed on the target list. Anything unclear is null, so no mail goes out.
+ * `id` must have passed SUBSCRIBER_UUID, because it goes into the query.
+ */
+async function lookupConfirmedEmail(id: string, env: Env): Promise<string | null> {
+  const listId = parseInt(env.LISTMONK_LIST_ID!, 10);
+  const query = encodeURIComponent(`subscribers.uuid = '${id}'`);
+  const resp = await callListmonkJson(env, `/api/subscribers?query=${query}&per_page=1`, { method: 'GET' });
+  const results = (resp.body as { data?: { results?: unknown } } | null)?.data?.results;
+  if (!resp.ok || !Array.isArray(results) || results.length !== 1) return null;
+
+  const row = results[0] as { uuid?: unknown; email?: unknown; status?: unknown; lists?: unknown };
+  if (row?.uuid !== id || row.status !== 'enabled' || typeof row.email !== 'string' || !Array.isArray(row.lists)) return null;
+  const confirmed = row.lists.some((entry) => Number(entry?.id) === listId && entry?.subscription_status === 'confirmed');
+  const email = row.email.trim().toLowerCase();
+  return confirmed && isValidEmail(email) ? email : null;
+}
+
+/**
+ * Welcomes a reader who has just confirmed. Best effort: it never throws, and the
+ * address's coordinator decides whether this is the first time.
+ */
+async function welcomeAfterConfirm(id: string, env: Env): Promise<void> {
+  // Under single opt-in the coordinator welcomes on the create instead.
+  if (!isDoubleOptIn(env) || !env.LISTMONK_WELCOME_TEMPLATE_ID) return;
+  try {
+    const email = await lookupConfirmedEmail(id, env);
+    if (!email) {
+      console.warn('welcome skipped: no confirmed subscriber for the confirmed id');
+      return;
+    }
+    const coordinator = coordinatorFor(env, email);
+    if (!coordinator) return;
+    const resp = await coordinator.fetch('https://coordinator/welcome', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    if (!resp.ok) console.error(`welcome failed for ${redactEmail(email)}: coordinator HTTP ${resp.status}`);
+  } catch (error) {
+    console.error(`welcome failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
  * Confirms a double opt-in from the blog. The email links to the site and the
  * page posts here, so a mail scanner that only fetches the link confirms nothing.
  *
@@ -1231,7 +1281,7 @@ const TEXT_NOTHING_TO_CONFIRM = 'This link has already been used or the subscrip
  * confirm: a second click, an unsubscribed reader or an unknown id. Only the page
  * title differs, so anything other than the confirmed title gets the neutral answer.
  */
-async function handleConfirm(request: Request, env: Env): Promise<Response> {
+async function handleConfirm(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (writesUnavailable(env)) return maintenanceResponse(request, env);
   try {
     const clientIP = getClientIP(request);
@@ -1257,7 +1307,12 @@ async function handleConfirm(request: Request, env: Env): Promise<Response> {
       signal: AbortSignal.timeout(10000),
     });
     if (resp.ok) {
-      if (CONFIRMED_PAGE.test(await resp.text())) return jsonResponse({ success: true }, 200, request, env);
+      if (CONFIRMED_PAGE.test(await resp.text())) {
+        // The reader is confirmed whatever happens to the welcome, so it runs after
+        // the answer and never changes it.
+        ctx.waitUntil(welcomeAfterConfirm(id, env));
+        return jsonResponse({ success: true }, 200, request, env);
+      }
       return jsonResponse({ success: false, status: 'nothing_to_confirm', error: TEXT_NOTHING_TO_CONFIRM }, 200, request, env);
     }
     if (resp.status < 500) return jsonResponse({ success: false, error: 'Invalid confirmation link' }, 400, request, env);
@@ -1684,6 +1739,8 @@ const INTENT_KEY = 'intent';
 const PENDING_KEY = 'pending';
 const EXHAUSTED_KEY = 'exhausted';
 const WELCOME_KEY = 'welcome-seq';
+/** When the welcome after a confirmation was claimed. Never cleared. */
+const CONFIRM_WELCOME_KEY = 'confirm-welcome-at';
 const OPTIN_RESENT_KEY = 'optin-resent-at';
 // Anyone can submit any address, so this bounds the mail one address can receive.
 const OPTIN_RESEND_WINDOW_MS = 24 * 60 * 60_000;
@@ -1799,6 +1856,11 @@ export class SubscriptionCoordinator {
       if (url.pathname === '/sync' && request.method === 'POST') {
         return Response.json(await this.runExclusive(() => this.sync()));
       }
+      if (url.pathname === '/welcome' && request.method === 'POST') {
+        if (isLegacyMode(this.env)) return new Response('maintenance', { status: 503 });
+        const { email } = await request.json() as { email: string };
+        return Response.json(await this.welcomeConfirmed(email));
+      }
       if (url.pathname === '/state') {
         return Response.json({
           intent: (await this.state.storage.get(INTENT_KEY)) ?? null,
@@ -1814,6 +1876,38 @@ export class SubscriptionCoordinator {
         { outcome: 'failed', error: error instanceof Error ? error.message : String(error) },
         { status: 500 },
       );
+    }
+  }
+
+  /**
+   * Sends one welcome to a confirmed address, at most once for the life of this
+   * object. The claim is stored before the send, so a crash, a failed send or a
+   * second confirmation cannot lead to a second mail. The send runs outside the
+   * exclusive section, so it cannot hold up an unsubscribe.
+   */
+  private async welcomeConfirmed(email: string): Promise<{ outcome: 'sent' | 'skipped' | 'failed' }> {
+    const claimed = await this.runExclusive(async () => {
+      const intent = await this.state.storage.get<CoordinatorIntent>(INTENT_KEY);
+      if (intent?.desired === 'unsubscribed') return false;
+      // WELCOME_KEY marks a welcome sent under single opt-in.
+      if (await this.state.storage.get(CONFIRM_WELCOME_KEY) !== undefined) return false;
+      if (await this.state.storage.get(WELCOME_KEY) !== undefined) return false;
+      await this.state.storage.put(CONFIRM_WELCOME_KEY, Date.now());
+      return true;
+    });
+    if (!claimed) return { outcome: 'skipped' };
+
+    const controller = new AbortController();
+    const budget = setTimeout(() => controller.abort(), providerBudgetMs(this.env));
+    try {
+      const sent = await sendListmonkWelcome(email, this.env, controller.signal);
+      if (sent.success) return { outcome: 'sent' };
+      // No retry and no Plunk fallback: a timeout may still have been delivered,
+      // and a missing welcome costs less than a second one.
+      console.error(`Listmonk welcome send failed for ${redactEmail(email)}: ${sent.error}`);
+      return { outcome: 'failed' };
+    } finally {
+      clearTimeout(budget);
     }
   }
 
@@ -2207,7 +2301,7 @@ export default {
     }
 
     if (path === '/api/confirm' && request.method === 'POST') {
-      return handleConfirm(request, env);
+      return handleConfirm(request, env, ctx);
     }
 
     if (path === '/api/unsubscribe' && request.method === 'POST') {

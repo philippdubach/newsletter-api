@@ -11,6 +11,13 @@ sets the subject. `optin.html` and `message.html` remain for links already sent.
 The Worker also reads `message.html`: `/api/confirm` reports success only when
 the page has the title "Confirmed" in an `h2`.
 
+`templates/welcome.html` is the source of transactional template 5, "Welcome /
+Thanks". It lives in the Listmonk database, not in the static folder, so install
+it in the Listmonk admin under Campaigns > Templates and set the subject there.
+The Worker fills `.Tx.Data.latest_newsletter_url` and `.Tx.Data.unsubscribe_url`.
+Without the first, the link goes to the archive; without the second, the footer
+has no unsubscribe link. Review the three linked posts from time to time.
+
 Recheck these copies against upstream when upgrading Listmonk. `index.html` and
 `optin.html` start from the upstream files. `optin.html` adds a redirect that
 confirms in the browser, so the email button is the only click.
